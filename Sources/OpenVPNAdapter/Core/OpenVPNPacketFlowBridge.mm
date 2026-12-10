@@ -2,6 +2,7 @@
 
 #include <sys/socket.h>
 #include <arpa/inet.h>
+#include <os/lock.h>
 
 #import "../include/OpenVPNError.h"
 #import "../include/OpenVPNPacket.h"
@@ -9,7 +10,36 @@
 #import "../include/OpenVPNAdapterPacketFlow.h"
 #import "../include/OpenVPNLogger.h"
 
-@implementation OpenVPNPacketFlowBridge
+@implementation OpenVPNPacketFlowBridge {
+    // Guards the socket ivars and the read generation: OpenVPN resets the sockets on its own thread
+    // while NEPacketTunnelFlow delivers packets on another.
+    os_unfair_lock _socketsLock;
+    NSUInteger _readGeneration;
+}
+
+@synthesize openVPNSocket = _openVPNSocket;
+@synthesize packetFlowSocket = _packetFlowSocket;
+
+- (instancetype)init {
+    if (self = [super init]) {
+        _socketsLock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
+
+- (CFSocketRef)openVPNSocket {
+    os_unfair_lock_lock(&_socketsLock);
+    CFSocketRef socket = _openVPNSocket;
+    os_unfair_lock_unlock(&_socketsLock);
+    return socket;
+}
+
+- (CFSocketRef)packetFlowSocket {
+    os_unfair_lock_lock(&_socketsLock);
+    CFSocketRef socket = _packetFlowSocket;
+    os_unfair_lock_unlock(&_socketsLock);
+    return socket;
+}
 
 #pragma mark - Sockets Configuration
 
@@ -42,11 +72,16 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 
     CFSocketContext socketCtxt = {0, (__bridge void *)self, NULL, NULL, NULL};
 
-    _packetFlowSocket = CFSocketCreateWithNative(kCFAllocatorDefault, sockets[0], kCFSocketDataCallBack,
-                                                 SocketCallback, &socketCtxt);
-    _openVPNSocket = CFSocketCreateWithNative(kCFAllocatorDefault, sockets[1], kCFSocketNoCallBack, NULL, NULL);
+    CFSocketRef packetFlowSocket = CFSocketCreateWithNative(kCFAllocatorDefault, sockets[0], kCFSocketDataCallBack,
+                                                            SocketCallback, &socketCtxt);
+    CFSocketRef openVPNSocket = CFSocketCreateWithNative(kCFAllocatorDefault, sockets[1], kCFSocketNoCallBack, NULL, NULL);
 
-    if (!(_packetFlowSocket && _openVPNSocket)) {
+    os_unfair_lock_lock(&_socketsLock);
+    _packetFlowSocket = packetFlowSocket;
+    _openVPNSocket = openVPNSocket;
+    os_unfair_lock_unlock(&_socketsLock);
+
+    if (!(packetFlowSocket && openVPNSocket)) {
         if (error) {
             NSDictionary *userInfo = @{
                 NSLocalizedDescriptionKey: @"Failed to create core foundation sockets from native sockets.",
@@ -61,10 +96,10 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
         return NO;
     }
 
-    if (!([self configureOptionsForSocket:_packetFlowSocket error:error] &&
-          [self configureOptionsForSocket:_openVPNSocket error:error])) { return NO; }
+    if (!([self configureOptionsForSocket:packetFlowSocket error:error] &&
+          [self configureOptionsForSocket:openVPNSocket error:error])) { return NO; }
 
-    CFRunLoopSourceRef packetFlowSocketSource = CFSocketCreateRunLoopSource(kCFAllocatorDefault, _packetFlowSocket, 0);
+    CFRunLoopSourceRef packetFlowSocketSource = CFSocketCreateRunLoopSource(kCFAllocatorDefault, packetFlowSocket, 0);
     CFRunLoopAddSource(CFRunLoopGetMain(), packetFlowSocketSource, kCFRunLoopDefaultMode);
     CFRelease(packetFlowSocketSource);
 
@@ -115,45 +150,78 @@ static void SocketCallback(CFSocketRef socket, CFSocketCallBackType type, CFData
 }
 
 - (void)invalidateSocketsIfNeeded {
-    if (_openVPNSocket) {
-        CFSocketInvalidate(_openVPNSocket);
-        CFRelease(_openVPNSocket);
+    os_unfair_lock_lock(&_socketsLock);
+    CFSocketRef openVPNSocket = _openVPNSocket;
+    CFSocketRef packetFlowSocket = _packetFlowSocket;
+    _openVPNSocket = NULL;
+    _packetFlowSocket = NULL;
+    _readGeneration += 1;
+    os_unfair_lock_unlock(&_socketsLock);
 
-        _openVPNSocket = NULL;
+    // A writer may still hold its own retain on the packet flow socket; invalidating makes its next send fail safely.
+    if (openVPNSocket) {
+        CFSocketInvalidate(openVPNSocket);
+        CFRelease(openVPNSocket);
     }
 
-    if (_packetFlowSocket) {
-        CFSocketInvalidate(_packetFlowSocket);
-        CFRelease(_packetFlowSocket);
-
-        _packetFlowSocket = NULL;
+    if (packetFlowSocket) {
+        CFSocketInvalidate(packetFlowSocket);
+        CFRelease(packetFlowSocket);
     }
 }
 
 - (void)startReading {
     NSAssert(self.packetFlow != nil, @"packetFlow property shouldn't be nil, set it before start reading packets.");
 
+    os_unfair_lock_lock(&_socketsLock);
+    NSUInteger generation = _readGeneration;
+    os_unfair_lock_unlock(&_socketsLock);
+
     __weak typeof(self) weakSelf = self;
 
     [self.packetFlow readPacketsWithCompletionHandler:^(NSArray<NSData *> *packets, NSArray<NSNumber *> *protocols) {
         __strong typeof(self) self = weakSelf;
+        if (self == nil) { return; }
 
-        [self writePackets:packets protocols:protocols toSocket:self.packetFlowSocket];
-        [self startReading];
+        [self writePackets:packets protocols:protocols];
+
+        // A reset started a new read loop; this one ends here instead of running beside it.
+        if ([self isReadGenerationCurrent:generation]) {
+            [self startReading];
+        }
     }];
+}
+
+- (BOOL)isReadGenerationCurrent:(NSUInteger)generation {
+    os_unfair_lock_lock(&_socketsLock);
+    BOOL isCurrent = generation == _readGeneration;
+    os_unfair_lock_unlock(&_socketsLock);
+    return isCurrent;
 }
 
 #pragma mark - TUN -> VPN
 
-- (void)writePackets:(NSArray<NSData *> *)packets protocols:(NSArray<NSNumber *> *)protocols toSocket:(CFSocketRef)socket {
+- (void)writePackets:(NSArray<NSData *> *)packets protocols:(NSArray<NSNumber *> *)protocols {
+    os_unfair_lock_lock(&_socketsLock);
+    CFSocketRef socket = _packetFlowSocket;
+    if (socket) { CFRetain(socket); }
+    os_unfair_lock_unlock(&_socketsLock);
+
     if (socket == NULL) { return; }
 
     [packets enumerateObjectsUsingBlock:^(NSData *data, NSUInteger idx, BOOL *stop) {
+        if (!CFSocketIsValid(socket)) {
+            *stop = YES;
+            return;
+        }
+
         NSNumber *protocolFamily = protocols[idx];
         OpenVPNPacket *packet = [[OpenVPNPacket alloc] initWithPacketFlowData:data protocolFamily:protocolFamily];
 
         CFSocketSendData(socket, NULL, (CFDataRef)packet.vpnData, 0.05);
     }];
+
+    CFRelease(socket);
 }
 
 #pragma mark - VPN -> TUN
